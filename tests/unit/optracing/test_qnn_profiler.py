@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -350,3 +352,57 @@ def test_default_config_has_expected_features():
     assert features["traceback"] is True
     assert features["enable_input_output_flow_events"] is True
     assert features["enable_sequencer_flow_events"] is True
+
+
+# =====================================================================
+# Profiler: ANSI stripping during session creation (issue #218)
+# =====================================================================
+
+
+def test_qnn_profiler_run_strips_ansi_from_native_stderr(tmp_path, caplog):
+    """Native stderr ANSI codes from ORT/QNN are stripped before logging.
+
+    Regression test for #218: QNN EP writes ANSI-colored error messages to
+    native stderr (fd 2).  ``QNNProfiler.run()`` must intercept them via
+    ``capture_native_stderr`` so that ANSI escape codes are removed and the
+    plain-text content is re-emitted through Python logging instead of
+    reaching the terminal raw.
+    """
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"fake")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+
+    mock_ort = MagicMock()
+    mock_session = MagicMock()
+    mock_ort.SessionOptions.return_value = MagicMock()
+
+    mock_input = MagicMock()
+    mock_input.name = "input"
+    mock_input.shape = [1, 3]
+    mock_input.type = "tensor(float)"
+    mock_session.get_inputs.return_value = [mock_input]
+    mock_session.run.return_value = [MagicMock()]
+
+    def _create_session_and_emit_ansi(*args, **kwargs):
+        # Simulate QNN EP emitting an ANSI-colored message to native stderr.
+        os.write(2, b"\x1b[1;31mFailed to load model\x1b[0m\n")
+        return mock_session
+
+    mock_ort.InferenceSession.side_effect = _create_session_and_emit_ansi
+
+    profiler = QNNProfiler(model_path, output_dir=output_dir, level="basic")
+
+    with (
+        patch.dict("sys.modules", {"onnxruntime": mock_ort}),
+        patch.object(profiler, "_collect_results", return_value=MagicMock()),
+        caplog.at_level(
+            logging.DEBUG,
+            logger="winml.modelkit.utils.native_stderr",
+        ),
+    ):
+        profiler.run(iterations=1, warmup=0)
+
+    logged_messages = " ".join(r.message for r in caplog.records)
+    assert "Failed to load model" in logged_messages
+    assert "\x1b[" not in logged_messages
