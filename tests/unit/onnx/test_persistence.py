@@ -377,6 +377,152 @@ class TestSaveOnnx:
 
 
 # ============================================================================
+# save_onnx OSError / disk-full tests
+# ============================================================================
+
+
+class TestSaveOnnxOsError:
+    """Tests for OSError handling in save_onnx (disk-full scenario)."""
+
+    def test_inline_oserror_raises_with_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """OSError from inline onnx.save_model re-raises with a clear message."""
+        import winml.modelkit.onnx.persistence as _mod
+
+        model = _make_tiny_model()
+
+        def _fail(*_a: object, **_kw: object) -> None:
+            raise OSError("write failed")
+
+        monkeypatch.setattr(_mod.onnx, "save_model", _fail)
+
+        with pytest.raises(OSError, match="Failed to write ONNX model"):
+            save_onnx(model, tmp_path / "model.onnx", use_external_data=False)
+
+    def test_inline_enospc_raises_disk_full_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """OSError with errno.ENOSPC produces an 'Insufficient disk space' message."""
+        import errno as errno_mod
+
+        import winml.modelkit.onnx.persistence as _mod
+
+        model = _make_tiny_model()
+
+        def _fail(*_a: object, **_kw: object) -> None:
+            raise OSError(errno_mod.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(_mod.onnx, "save_model", _fail)
+
+        with pytest.raises(OSError, match="Insufficient disk space"):
+            save_onnx(model, tmp_path / "model.onnx", use_external_data=False)
+
+    def test_external_enospc_raises_disk_full_message(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """OSError with ENOSPC on external-data save produces a clear message."""
+        import errno as errno_mod
+
+        import winml.modelkit.onnx.persistence as _mod
+
+        model = _make_model_with_initializer()
+
+        def _fail(*_a: object, **_kw: object) -> None:
+            raise OSError(errno_mod.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(_mod.onnx, "save_model", _fail)
+
+        with pytest.raises(OSError, match="Insufficient disk space"):
+            save_onnx(model, tmp_path / "model.onnx", threshold_size=0)
+
+    def test_inline_oserror_cleans_up_partial_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When inline save fails, any partial .onnx file is removed."""
+        import winml.modelkit.onnx.persistence as _mod
+
+        model = _make_tiny_model()
+        model_path = tmp_path / "model.onnx"
+
+        # Simulate a partial write: the file is created before the error
+        def _partial_write(*_a: object, **_kw: object) -> None:
+            model_path.write_bytes(b"partial")  # corrupt partial content
+            raise OSError("write interrupted")
+
+        monkeypatch.setattr(_mod.onnx, "save_model", _partial_write)
+
+        with pytest.raises(OSError):
+            save_onnx(model, model_path, use_external_data=False)
+
+        assert not model_path.exists(), "Partial .onnx must be cleaned up on failure"
+
+    def test_external_oserror_cleans_up_partial_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When external save fails, partial .onnx and .data files are removed."""
+        import winml.modelkit.onnx.persistence as _mod
+
+        model = _make_model_with_initializer()
+        model_path = tmp_path / "model.onnx"
+        data_path = tmp_path / "model.onnx.data"
+
+        def _partial_write(*_a: object, **_kw: object) -> None:
+            # Simulate partial write of both files before failure
+            model_path.write_bytes(b"partial onnx")
+            data_path.write_bytes(b"partial data")
+            raise OSError("disk full")
+
+        monkeypatch.setattr(_mod.onnx, "save_model", _partial_write)
+
+        with pytest.raises(OSError):
+            save_onnx(model, model_path, threshold_size=0)
+
+        assert not model_path.exists(), "Partial .onnx must be cleaned up on failure"
+        assert not data_path.exists(), "Partial .data must be cleaned up on failure"
+
+    def test_external_oserror_restores_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CWD is restored to its original value even when external save fails."""
+        import pathlib
+
+        import winml.modelkit.onnx.persistence as _mod
+
+        model = _make_model_with_initializer()
+        original_cwd = pathlib.Path.cwd()
+
+        def _fail(*_a: object, **_kw: object) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(_mod.onnx, "save_model", _fail)
+
+        with pytest.raises(OSError):
+            save_onnx(model, tmp_path / "model.onnx", threshold_size=0)
+
+        assert pathlib.Path.cwd() == original_cwd, "CWD must be restored after a failed save"
+
+    def test_oserror_chains_original_exception(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The re-raised OSError chains the original exception as __cause__."""
+        import winml.modelkit.onnx.persistence as _mod
+
+        model = _make_tiny_model()
+        original_error = OSError("original low-level error")
+
+        def _fail(*_a: object, **_kw: object) -> None:
+            raise original_error
+
+        monkeypatch.setattr(_mod.onnx, "save_model", _fail)
+
+        with pytest.raises(OSError) as exc_info:
+            save_onnx(model, tmp_path / "model.onnx", use_external_data=False)
+
+        assert exc_info.value.__cause__ is original_error
+
+
+# ============================================================================
 # cleanup_onnx tests
 # ============================================================================
 
